@@ -172,6 +172,7 @@ impl RendezvousServer {
                 "N"
             }
         );
+        license::start_metrics_reporter();
         if test_addr.to_lowercase() != "no" {
             let test_addr = if test_addr.is_empty() {
                 listener.local_addr()?

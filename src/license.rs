@@ -20,6 +20,7 @@ const DEFAULT_TIMEOUT_SECS: u64 = 2;
 const CACHE_PRUNE_THRESHOLD: usize = 4096;
 const CACHE_PRUNE_EXTRA_SECS: u64 = 300;
 const ERROR_BACKOFF_SECS: u64 = 10;
+const DEFAULT_STATS_INTERVAL_SECS: u64 = 60;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -32,6 +33,7 @@ pub struct Config {
     pub timeout: Duration,
     pub bind_uuid_pk: bool,
     pub kick_on_revoke: bool,
+    pub stats_interval: Duration,
 }
 
 impl Config {
@@ -52,6 +54,10 @@ impl Config {
             timeout: Duration::from_secs(timeout),
             bind_uuid_pk: env_bool("LICENSE_BIND_UUID_PK", false),
             kick_on_revoke: env_bool("LICENSE_KICK_ON_REVOKE", false),
+            stats_interval: Duration::from_secs(env_u64(
+                "LICENSE_STATS_INTERVAL",
+                DEFAULT_STATS_INTERVAL_SECS,
+            )),
         };
         if config.enforce && config.api_token.is_empty() {
             log::warn!("LICENSE_API_TOKEN is empty: license server will reject checks");
@@ -71,6 +77,11 @@ static DENIED: AtomicU64 = AtomicU64::new(0);
 static ERRORS: AtomicU64 = AtomicU64::new(0);
 static CACHE_HITS: AtomicU64 = AtomicU64::new(0);
 static CACHE_MISSES: AtomicU64 = AtomicU64::new(0);
+static HTTP_REQUESTS: AtomicU64 = AtomicU64::new(0);
+static HTTP_ERRORS: AtomicU64 = AtomicU64::new(0);
+static LATENCY_TOTAL_MS: AtomicU64 = AtomicU64::new(0);
+static LATENCY_MAX_MS: AtomicU64 = AtomicU64::new(0);
+static BACKOFF_SKIPS: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Stats {
@@ -79,6 +90,34 @@ pub struct Stats {
     pub errors: u64,
     pub cache_hits: u64,
     pub cache_misses: u64,
+    pub http_requests: u64,
+    pub http_errors: u64,
+    pub latency_total_ms: u64,
+    pub latency_max_ms: u64,
+    pub backoff_skips: u64,
+}
+
+impl Stats {
+    pub fn cache_lookups(&self) -> u64 {
+        self.cache_hits + self.cache_misses
+    }
+
+    pub fn cache_hit_rate(&self) -> f64 {
+        let lookups = self.cache_lookups();
+        if lookups == 0 {
+            0.0
+        } else {
+            self.cache_hits as f64 * 100.0 / lookups as f64
+        }
+    }
+
+    pub fn latency_avg_ms(&self) -> f64 {
+        if self.http_requests == 0 {
+            0.0
+        } else {
+            self.latency_total_ms as f64 / self.http_requests as f64
+        }
+    }
 }
 
 pub fn stats() -> Stats {
@@ -88,7 +127,54 @@ pub fn stats() -> Stats {
         errors: ERRORS.load(Ordering::Relaxed),
         cache_hits: CACHE_HITS.load(Ordering::Relaxed),
         cache_misses: CACHE_MISSES.load(Ordering::Relaxed),
+        http_requests: HTTP_REQUESTS.load(Ordering::Relaxed),
+        http_errors: HTTP_ERRORS.load(Ordering::Relaxed),
+        latency_total_ms: LATENCY_TOTAL_MS.load(Ordering::Relaxed),
+        latency_max_ms: LATENCY_MAX_MS.load(Ordering::Relaxed),
+        backoff_skips: BACKOFF_SKIPS.load(Ordering::Relaxed),
     }
+}
+
+fn record_latency(started: Instant) -> u64 {
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    HTTP_REQUESTS.fetch_add(1, Ordering::Relaxed);
+    LATENCY_TOTAL_MS.fetch_add(elapsed_ms, Ordering::Relaxed);
+    LATENCY_MAX_MS.fetch_max(elapsed_ms, Ordering::Relaxed);
+    elapsed_ms
+}
+
+static METRICS_STARTED: AtomicU64 = AtomicU64::new(0);
+
+pub fn start_metrics_reporter() {
+    let interval_secs = config().stats_interval.as_secs();
+    if interval_secs == 0 {
+        return;
+    }
+    if METRICS_STARTED.swap(1, Ordering::SeqCst) != 0 {
+        return;
+    }
+    hbb_common::tokio::spawn(async move {
+        let mut ticker =
+            hbb_common::tokio::time::interval(Duration::from_secs(interval_secs));
+        ticker.tick().await;
+        loop {
+            ticker.tick().await;
+            let s = stats();
+            log::info!(
+                "license stats: allowed={} denied={} http_requests={} http_errors={} avg_latency_ms={:.1} max_latency_ms={} cache_hits={} cache_misses={} cache_hit_rate={:.1}% backoff_skips={}",
+                s.allowed,
+                s.denied,
+                s.http_requests,
+                s.http_errors,
+                s.latency_avg_ms(),
+                s.latency_max_ms,
+                s.cache_hits,
+                s.cache_misses,
+                s.cache_hit_rate(),
+                s.backoff_skips,
+            );
+        }
+    });
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -313,26 +399,44 @@ pub async fn is_licensed(id: &str) -> bool {
         Lookup::Fresh(entry.allowed)
     } else if error_backoff_active() {
         CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+        BACKOFF_SKIPS.fetch_add(1, Ordering::Relaxed);
         Lookup::Unavailable
     } else {
         CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
         match CLIENT.as_ref() {
-            Some(client) => match fetch_with(client, id, cfg).await {
-                Ok(allowed) => {
-                    clear_error();
-                    let checked_at = Instant::now();
-                    let mut cache = lock_cache();
-                    cache.put(id, allowed, checked_at);
-                    cache.prune(cfg, checked_at);
-                    Lookup::Fetched(allowed)
+            Some(client) => {
+                let started = Instant::now();
+                match fetch_with(client, id, cfg).await {
+                    Ok(allowed) => {
+                        let latency_ms = record_latency(started);
+                        log::debug!(
+                            "license http: id={} allowed={} latency_ms={}",
+                            id,
+                            allowed,
+                            latency_ms
+                        );
+                        clear_error();
+                        let checked_at = Instant::now();
+                        let mut cache = lock_cache();
+                        cache.put(id, allowed, checked_at);
+                        cache.prune(cfg, checked_at);
+                        Lookup::Fetched(allowed)
+                    }
+                    Err(err) => {
+                        let latency_ms = record_latency(started);
+                        note_error();
+                        HTTP_ERRORS.fetch_add(1, Ordering::Relaxed);
+                        ERRORS.fetch_add(1, Ordering::Relaxed);
+                        log::warn!(
+                            "license check failed for id={} latency_ms={}: {}",
+                            id,
+                            latency_ms,
+                            err
+                        );
+                        Lookup::Unavailable
+                    }
                 }
-                Err(err) => {
-                    note_error();
-                    ERRORS.fetch_add(1, Ordering::Relaxed);
-                    log::warn!("license check failed for id={}: {}", id, err);
-                    Lookup::Unavailable
-                }
-            },
+            }
             None => {
                 note_error();
                 ERRORS.fetch_add(1, Ordering::Relaxed);
@@ -419,6 +523,7 @@ mod tests {
             timeout: Duration::from_secs(2),
             bind_uuid_pk: false,
             kick_on_revoke: false,
+            stats_interval: Duration::from_secs(60),
         }
     }
 
@@ -520,6 +625,23 @@ mod tests {
         remember_peer("id-1", known);
         assert!(is_peer_ip_known(known));
         assert!(!is_peer_ip_known(unknown));
+    }
+
+    #[test]
+    fn stats_rates() {
+        let stats = Stats {
+            allowed: 2,
+            denied: 3,
+            cache_hits: 3,
+            cache_misses: 1,
+            http_requests: 2,
+            latency_total_ms: 10,
+            latency_max_ms: 7,
+            ..Default::default()
+        };
+        assert_eq!(stats.cache_lookups(), 4);
+        assert!((stats.cache_hit_rate() - 75.0).abs() < f64::EPSILON);
+        assert!((stats.latency_avg_ms() - 5.0).abs() < f64::EPSILON);
     }
 
     fn spawn_server(status: &'static str, body: &'static str) -> String {
