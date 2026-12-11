@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    net::IpAddr,
     sync::{
         atomic::{AtomicU64, Ordering},
         Mutex,
@@ -18,6 +19,7 @@ const DEFAULT_GRACE_SECS: u64 = 900;
 const DEFAULT_TIMEOUT_SECS: u64 = 2;
 const CACHE_PRUNE_THRESHOLD: usize = 4096;
 const CACHE_PRUNE_EXTRA_SECS: u64 = 300;
+const ERROR_BACKOFF_SECS: u64 = 10;
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -131,10 +133,63 @@ impl Cache {
 
 static CACHE: Lazy<Mutex<Cache>> = Lazy::new(|| Mutex::new(Cache::default()));
 
+static REGISTERED_IPS: Lazy<Mutex<HashMap<IpAddr, (String, Instant)>>> =
+    Lazy::new(|| Mutex::new(HashMap::new()));
+
+static LAST_ERROR_AT: Lazy<Mutex<Option<Instant>>> = Lazy::new(|| Mutex::new(None));
+
 fn lock_cache() -> std::sync::MutexGuard<'static, Cache> {
     CACHE
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn error_backoff_active() -> bool {
+    LAST_ERROR_AT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .map(|at| at.elapsed() < Duration::from_secs(ERROR_BACKOFF_SECS))
+        .unwrap_or(false)
+}
+
+fn note_error() {
+    *LAST_ERROR_AT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Instant::now());
+}
+
+fn clear_error() {
+    *LAST_ERROR_AT
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+}
+
+pub fn remember_peer(id: &str, ip: IpAddr) {
+    let cfg = config();
+    let now = Instant::now();
+    let mut ips = REGISTERED_IPS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if ips.len() > CACHE_PRUNE_THRESHOLD {
+        let max_age = cfg.ttl + cfg.grace + Duration::from_secs(CACHE_PRUNE_EXTRA_SECS);
+        ips.retain(|_, (_, checked_at)| now.saturating_duration_since(*checked_at) <= max_age);
+    }
+    ips.insert(ip, (id.to_owned(), now));
+}
+
+pub fn is_peer_ip_known(ip: IpAddr) -> bool {
+    let cfg = config();
+    let now = Instant::now();
+    let ips = REGISTERED_IPS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    ips.get(&ip)
+        .map(|(_, checked_at)| now.saturating_duration_since(*checked_at) <= cfg.ttl + cfg.grace)
+        .unwrap_or(false)
+}
+
+pub fn is_source_allowed(ip: IpAddr) -> bool {
+    !config().enforce || is_peer_ip_known(ip)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -256,11 +311,15 @@ pub async fn is_licensed(id: &str) -> bool {
     let lookup = if let Some(entry) = cached.filter(|_| fresh) {
         CACHE_HITS.fetch_add(1, Ordering::Relaxed);
         Lookup::Fresh(entry.allowed)
+    } else if error_backoff_active() {
+        CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
+        Lookup::Unavailable
     } else {
         CACHE_MISSES.fetch_add(1, Ordering::Relaxed);
         match CLIENT.as_ref() {
             Some(client) => match fetch_with(client, id, cfg).await {
                 Ok(allowed) => {
+                    clear_error();
                     let checked_at = Instant::now();
                     let mut cache = lock_cache();
                     cache.put(id, allowed, checked_at);
@@ -268,12 +327,14 @@ pub async fn is_licensed(id: &str) -> bool {
                     Lookup::Fetched(allowed)
                 }
                 Err(err) => {
+                    note_error();
                     ERRORS.fetch_add(1, Ordering::Relaxed);
                     log::warn!("license check failed for id={}: {}", id, err);
                     Lookup::Unavailable
                 }
             },
             None => {
+                note_error();
                 ERRORS.fetch_add(1, Ordering::Relaxed);
                 log::warn!("license HTTP client is not available");
                 Lookup::Unavailable
@@ -450,6 +511,15 @@ mod tests {
         let cache = Cache::default();
         assert!(cache.is_fresh(entry(true, now, Duration::from_secs(299)), &cfg, now));
         assert!(!cache.is_fresh(entry(true, now, Duration::from_secs(301)), &cfg, now));
+    }
+
+    #[test]
+    fn registered_ip_is_known() {
+        let known: IpAddr = "203.0.113.10".parse().unwrap();
+        let unknown: IpAddr = "203.0.113.11".parse().unwrap();
+        remember_peer("id-1", known);
+        assert!(is_peer_ip_known(known));
+        assert!(!is_peer_ip_known(unknown));
     }
 
     fn spawn_server(status: &'static str, body: &'static str) -> String {

@@ -1,4 +1,5 @@
 use crate::common::*;
+use crate::license;
 use crate::peer::*;
 use hbb_common::{
     allow_err, bail,
@@ -13,7 +14,7 @@ use hbb_common::{
     log,
     protobuf::{Message as _, MessageField},
     rendezvous_proto::{
-        register_pk_response::Result::{TOO_FREQUENT, UUID_MISMATCH},
+        register_pk_response::Result::{NOT_SUPPORT, TOO_FREQUENT, UUID_MISMATCH},
         *,
     },
     tcp::{listen_any, FramedStream},
@@ -326,6 +327,10 @@ impl RendezvousServer {
                 Some(rendezvous_message::Union::RegisterPeer(rp)) => {
                     // B registered
                     if !rp.id.is_empty() {
+                        if !license::is_licensed(&rp.id).await {
+                            log::warn!("Unlicensed peer rejected on RegisterPeer: {}", rp.id);
+                            return Ok(());
+                        }
                         log::trace!("New peer registered: {:?} {:?}", &rp.id, &addr);
                         self.update_addr(rp.id, addr, socket).await?;
                         if self.inner.serial > rp.serial {
@@ -349,6 +354,10 @@ impl RendezvousServer {
                         return send_rk_res(socket, addr, UUID_MISMATCH).await;
                     } else if !self.check_ip_blocker(&ip, &id).await {
                         return send_rk_res(socket, addr, TOO_FREQUENT).await;
+                    }
+                    if !license::is_licensed(&id).await {
+                        log::warn!("Unlicensed peer rejected on RegisterPk: {} ({})", id, ip);
+                        return send_rk_res(socket, addr, NOT_SUPPORT).await;
                     }
                     let peer = self.pm.get_or(&id).await;
                     let (changed, ip_changed) = {
@@ -414,6 +423,7 @@ impl RendezvousServer {
                             );
                         }
                     }
+                    license::remember_peer(&id, try_into_v4(addr).ip());
                     if changed {
                         self.pm.update_pk(id, peer, addr, rk.uuid, rk.pk, ip).await;
                     }
@@ -494,6 +504,16 @@ impl RendezvousServer {
                     // there maybe several attempt, so sink can be none
                     if let Some(sink) = sink.take() {
                         self.tcp_punch.lock().await.insert(try_into_v4(addr), sink);
+                    }
+                    if !license::is_source_allowed(try_into_v4(addr).ip())
+                        || !license::is_licensed(&rf.id).await
+                    {
+                        log::warn!(
+                            "Relay request rejected: target={} from={}",
+                            rf.id,
+                            addr
+                        );
+                        return true;
                     }
                     if let Some(peer) = self.pm.get_in_memory(&rf.id).await {
                         let mut msg_out = RendezvousMessage::new();
@@ -596,6 +616,7 @@ impl RendezvousServer {
         if let Some(old) = ip_change {
             log::info!("IP change of {} from {} to {}", id, old, socket_addr);
         }
+        license::remember_peer(&id, try_into_v4(socket_addr).ip());
         let mut msg_out = RendezvousMessage::new();
         msg_out.set_register_peer_response(RegisterPeerResponse {
             request_pk,
@@ -681,6 +702,32 @@ impl RendezvousServer {
         let mut ph = ph;
         if !key.is_empty() && ph.licence_key != key {
             log::warn!("Authentication failed from {} for peer {} - invalid key", addr, ph.id);
+            let mut msg_out = RendezvousMessage::new();
+            msg_out.set_punch_hole_response(PunchHoleResponse {
+                failure: punch_hole_response::Failure::LICENSE_MISMATCH.into(),
+                ..Default::default()
+            });
+            return Ok((msg_out, None));
+        }
+        if !license::is_source_allowed(try_into_v4(addr).ip()) {
+            log::warn!(
+                "PunchHoleRequest from unregistered source {} for peer {}",
+                addr,
+                ph.id
+            );
+            let mut msg_out = RendezvousMessage::new();
+            msg_out.set_punch_hole_response(PunchHoleResponse {
+                failure: punch_hole_response::Failure::LICENSE_MISMATCH.into(),
+                ..Default::default()
+            });
+            return Ok((msg_out, None));
+        }
+        if !license::is_licensed(&ph.id).await {
+            log::warn!(
+                "PunchHoleRequest to unlicensed peer {} from {}",
+                ph.id,
+                addr
+            );
             let mut msg_out = RendezvousMessage::new();
             msg_out.set_punch_hole_response(PunchHoleResponse {
                 failure: punch_hole_response::Failure::LICENSE_MISMATCH.into(),
