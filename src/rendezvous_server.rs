@@ -511,11 +511,16 @@ impl RendezvousServer {
                     if let Some(sink) = sink.take() {
                         self.tcp_punch.lock().await.insert(try_into_v4(addr), sink);
                     }
-                    if !license::is_source_allowed(try_into_v4(addr).ip())
-                        || !license::is_licensed(&rf.id).await
-                    {
+                    if !license::is_source_allowed(try_into_v4(addr).ip()) {
                         log::warn!(
-                            "Relay request rejected: target={} from={}",
+                            "Relay request from unregistered source {} for peer {}; allowing by target license",
+                            addr,
+                            rf.id
+                        );
+                    }
+                    if !license::is_licensed(&rf.id).await {
+                        log::warn!(
+                            "Relay request rejected: unlicensed target={} from={}",
                             rf.id,
                             addr
                         );
