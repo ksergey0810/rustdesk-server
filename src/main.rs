@@ -8,8 +8,15 @@ use hbbs::{common::*, *};
 const RMEM: usize = 0;
 
 fn main() -> ResultType<()> {
+    std::fs::create_dir_all("logs")?;
     let _logger = Logger::try_with_env_or_str("info")?
-        .log_to_stdout()
+        .log_to_file(FileSpec::default().directory("logs").basename("hbbs"))
+        .rotate(
+            Criterion::Size(10 * 1024 * 1024),
+            Naming::Numbers,
+            Cleanup::KeepLogFiles(10),
+        )
+        .duplicate_to_stdout(Duplicate::All)
         .format(opt_format)
         .write_mode(WriteMode::Async)
         .start()?;
